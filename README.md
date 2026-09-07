@@ -112,7 +112,18 @@ actualización de Hyprland hay que repetirlo o el plugin deja de cargar.
   `~/.config/hypr/hyprland/`, lo pisa cada actualización de end-4.
 - **Los plugins de hyprpm se compilan contra la versión exacta de Hyprland.**
   Tras cada actualización del compositor hay que volver a lanzar `hyprpm update`
-  o el plugin deja de cargar.
+  o el plugin deja de cargar. **Y `hyprpm update` a secas NO siempre basta**:
+  decide si bajar cabeceras nuevas mirando el número de versión de Hyprland, así
+  que cuando solo cambia el número de compilación del paquete (`0.56.2-1` →
+  `0.56.2-2.1`, que trajo aquamarine 0.14 → 0.15) dice *"Headers up to date"*,
+  recompila contra cabeceras rancias y el plugin sigue sin cargar. Peor aún:
+  *anota* el hash nuevo en `state.toml` mientras compila con el viejo, así que
+  el estado miente y hay que ir a mirar la fecha de `headersRoot/`. La salida es
+  `hyprpm update -f`, que se salta la comprobación y clona las fuentes de
+  verdad. Síntoma: cartel rojo de *unknown config key 'plugin.X.*'* al arrancar,
+  y `hyprctl plugin load` respondiendo *"Version mismatch"*. Para comparar,
+  `hyprctl systeminfo` imprime el ABI del compositor vivo y
+  `/var/cache/hyprpm/<usuario>/state.toml` el del plugin.
 - **Nvidia**: `system/nvidia/` limita la fuga de VRAM del driver (~1 GiB en vez
   de ~100 MiB). Solo importa cuando el compositor corre **sobre** la Nvidia; en
   modo híbrido, con la sesión en la Intel, no interviene.
