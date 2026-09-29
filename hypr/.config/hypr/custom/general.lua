@@ -10,6 +10,10 @@ hl.config({
   general = {
     layout = "scrolling",
     border_size = 3,
+    -- No resizing by dragging a border: the grab area spanned the whole
+    -- 14 px between two windows and kept catching stray clicks.
+    -- SUPER + right-drag still resizes; SUPER+SHIFT+D undoes it.
+    resize_on_border = false,
     col = {
       active_border = "rgba(0DB7D4FF)",
     },
