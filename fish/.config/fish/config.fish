@@ -36,3 +36,10 @@ export PATH="$HOME/.local/bin:$PATH"
 
 # opencode
 fish_add_path /home/marcrock/.opencode/bin
+
+# Flutter (fvm) + Android SDK + JDK 17 — toolchain Android/Flutter
+fish_add_path $HOME/fvm/versions/stable/bin
+fish_add_path $HOME/Android/Sdk/platform-tools
+set -gx ANDROID_HOME $HOME/Android/Sdk
+set -gx ANDROID_SDK_ROOT $HOME/Android/Sdk
+set -gx JAVA_HOME /usr/lib/jvm/java-17-openjdk
