@@ -316,3 +316,17 @@ end
 hl.bind("SUPER + SHIFT + D", reset_window_sizes,
     { description = "Window: Reset sizes on the workspace to default" })
 -- end -- reset-window-size ----------------------------------------------------
+
+-- super-solo-abre-busqueda ---------------------------------------------------
+-- Upstream binds SUPER_L/SUPER_R to quickshell's `searchToggleRelease` global.
+-- Quickshell's GlobalShortcut fires onReleased even when another key was
+-- pressed while Super was held, so Super+1, Super+Tab... also opened search.
+-- The old .conf cancelled it with a `catchall` bind, which Hyprland now only
+-- allows inside submaps. Instead, let Hyprland decide: a `release` bind is
+-- dropped when another key was pressed in between. Same fix as end-4 upstream
+-- (dots-hyprland #3726); drop this block once the local copy has it.
+hl.unbind("SUPER + SUPER_L")
+hl.unbind("SUPER + SUPER_R")
+local qsSearchToggle = hl.dsp.exec_cmd("qs -c $qsConfig ipc call search toggle || pkill fuzzel || fuzzel")
+hl.bind("SUPER + SUPER_L", qsSearchToggle, { release = true, description = "Shell: Toggle search" })
+hl.bind("SUPER + SUPER_R", qsSearchToggle, { release = true })
