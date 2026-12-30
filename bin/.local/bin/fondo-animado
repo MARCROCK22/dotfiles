@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Pone el fondo Jinx Hoodie ASCII en todos los monitores, con
+# linux-wallpaperengine.
+#
+# El proyecto es propio, no del Workshop: Steam NO lo vuelve a bajar. Vive en
+# la carpeta myprojects de Wallpaper Engine. jinx_ascii es el original de
+# Windows; jinx_ascii_linux es la copia con las barras de musica corregidas:
+# color derecho con decimales ("1 0 1" no se dibujaba), opacidad 1, mas
+# ganancia en Simple_Audio_Bars.frag, brillo guiado por el bajo de verdad
+# (jinx_beat.vert, jinx_waves.vert) y velocidad 1.5, como el 150 % de Windows.
+#
+# --disable-parallax: con parallax salen bandas grises en los bordes.
+#
+# Usa una version propia del programa (~/.local/opt/linux-wallpaperengine), que
+# no se actualiza con el sistema: la de AUR no sabe mostrar la caratula, el
+# titulo ni el artista de Spotify. Codigo y parche en
+# ~/.local/src/linux-wallpaperengine, rama fondo-animado.
+#
+# Barras de musica, hora y fecha desactivadas a proposito: para volver a verlas,
+# quitar audiobarsleft/right, clock y datedmmyyyy del final.
+#
+# Para quitar el fondo: pkill -x linux-wallpaper
+set -u
+
+FONDO="$HOME/.local/share/Steam/steamapps/common/wallpaper_engine/projects/myprojects/jinx_ascii_linux"
+REGISTRO="$HOME/.local/state/fondo-animado.log"
+
+# Instancia unica. El cerrojo lo hereda el programa con el exec del final, asi
+# que dura lo que dure el fondo.
+exec 9>"${XDG_RUNTIME_DIR:-/run/user/$UID}/fondo-animado.lock"
+flock -n 9 || exit 0
+
+# Despues del cerrojo: si no, una segunda ejecucion vaciaria el registro.
+mkdir -p "$(dirname "$REGISTRO")"
+exec >"$REGISTRO" 2>&1
+
+# Al iniciar sesion el segundo monitor puede tardar un poco en aparecer.
+for _ in {1..20}; do
+    mapfile -t monitores < <(hyprctl monitors -j | jq -r '.[].name')
+    ((${#monitores[@]} >= 2)) && break
+    sleep 0.5
+done
+
+if ((${#monitores[@]} == 0)); then
+    echo "no se encontro ningun monitor"
+    exit 1
+fi
+
+args=()
+for m in "${monitores[@]}"; do
+    args+=(--scaling fill --screen-root "$m" --bg "$FONDO")
+done
+
+# El audio llega en bloques de 60 ms en vez de 100: el brillo va unos 45 ms detras
+# de la musica. Bajarlo mas no mejora, y con la version de AUR acumula retraso.
+export PULSE_LATENCY_MSEC=60
+
+motor="$HOME/.local/opt/linux-wallpaperengine"
+if [[ -x $motor/linux-wallpaperengine ]]; then
+    export LD_LIBRARY_PATH="$motor/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    cd "$motor" || exit 1
+    programa=./linux-wallpaperengine
+else
+    echo "falta la version propia; uso la de AUR"
+    programa=linux-wallpaperengine
+fi
+
+exec "$programa" --silent --fps 60 --disable-parallax "${args[@]}" \
+    --set-property asciistyle=2 \
+    --set-property audiobarsleft=0 --set-property audiobarsright=0 \
+    --set-property datedmmyyyy=0 --set-property clock=0

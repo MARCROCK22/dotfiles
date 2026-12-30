@@ -31,3 +31,10 @@ end)
 hl.on("hyprland.start", function()
     hl.exec_cmd("$HOME/.local/bin/barra-viva")
 end)
+
+-- Fondo animado --------------------------------------------------------------
+-- Jinx ASCII, de Wallpaper Engine, en todos los monitores. Se
+-- dibuja por encima del fondo de quickshell. Ver la cabecera del script.
+hl.on("hyprland.start", function()
+    hl.exec_cmd("$HOME/.local/bin/fondo-animado")
+end)
