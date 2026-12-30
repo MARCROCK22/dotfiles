@@ -39,6 +39,10 @@ LazyLoader {
     default property Item contentItem
     property real popupBackgroundMargin: 0
     property int graceMs: 450
+    // Aire entre el fondo y el contenido, y radio del fondo. Con 0 el contenido
+    // llega de borde a borde (MediaPopup, por la carátula).
+    property real contentPadding: 10
+    property real cornerRadius: Appearance.rounding.small
 
     // DOS fuentes de hover, y hacen falta las dos:
     //  · `hoverInterior` va en popupBackground, que es el PADRE del contenido:
@@ -136,7 +140,7 @@ LazyLoader {
 
         Rectangle {
             id: popupBackground
-            readonly property real margin: 10
+            readonly property real margin: root.contentPadding
             anchors {
                 fill: parent
                 leftMargin: Appearance.sizes.elevationMargin + root.popupBackgroundMargin * (!popupWindow.anchors.left)
@@ -147,7 +151,7 @@ LazyLoader {
             implicitWidth: root.contentItem.implicitWidth + margin * 2
             implicitHeight: root.contentItem.implicitHeight + margin * 2
             color: Appearance.m3colors.m3surfaceContainer
-            radius: Appearance.rounding.small
+            radius: root.cornerRadius
             children: [root.contentItem]
 
             border.width: 1

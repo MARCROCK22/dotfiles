@@ -354,6 +354,7 @@ ARCHIVOS_SHELL=(
     "reemplazo	modules/ii/bar/StyledPopup.qml"
     "reemplazo	modules/ii/background/Background.qml"
     "nuevo	modules/ii/bar/AlertLine.qml"
+    "nuevo	modules/ii/bar/BotonMedia.qml"
     "nuevo	modules/ii/bar/GpuWidget.qml"
     "nuevo	modules/ii/bar/IslandGroup.qml"
     "nuevo	modules/ii/bar/KeyboardLayoutButton.qml"
