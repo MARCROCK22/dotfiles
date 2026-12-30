@@ -213,5 +213,47 @@ StyledPopup {
                 }
             }
         }
+
+        // ── UPS ──────────────────────────────────────────────────────────
+        // El % se rotula «estimada» porque no lo da el UPS: NUT lo saca del
+        // voltaje (ver StatsProbe). El voltaje va aparte para poder juzgarlo.
+        Column {
+            anchors.top: parent.top
+            spacing: 8
+            visible: root.probe.upsHayDato
+
+            StyledPopupHeaderRow {
+                icon: root.probe.upsEnBateria ? "power_off" : "power"
+                label: "UPS"
+            }
+            Column {
+                spacing: 4
+                StyledPopupValueRow {
+                    icon: root.probe.upsEnBateria ? "warning" : "check_circle"
+                    label: "Estado:"
+                    value: root.probe.upsEstadoTexto
+                }
+                StyledPopupValueRow {
+                    icon: "battery_full"
+                    label: "Batería (estimada):"
+                    value: `${root.probe.upsNivel}%`
+                }
+                StyledPopupValueRow {
+                    icon: "electric_bolt"
+                    label: "Voltaje batería:"
+                    value: root.probe.upsVoltajeBat >= 0 ? `${root.probe.upsVoltajeBat.toFixed(2)} V` : "--"
+                }
+                StyledPopupValueRow {
+                    icon: "input"
+                    label: "Entrada:"
+                    value: root.probe.upsEntrada >= 0 ? `${root.probe.upsEntrada.toFixed(1)} V` : "--"
+                }
+                StyledPopupValueRow {
+                    icon: "output"
+                    label: "Salida:"
+                    value: root.probe.upsSalida >= 0 ? `${root.probe.upsSalida.toFixed(1)} V` : "--"
+                }
+            }
+        }
     }
 }

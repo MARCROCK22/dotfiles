@@ -353,6 +353,7 @@ ARCHIVOS_SHELL=(
     "reemplazo	modules/common/Config.qml"
     "reemplazo	modules/ii/bar/StyledPopup.qml"
     "reemplazo	modules/ii/background/Background.qml"
+    "reemplazo	modules/ii/bar/Media.qml"
     "nuevo	modules/ii/bar/AlertLine.qml"
     "nuevo	modules/ii/bar/BotonMedia.qml"
     "nuevo	modules/ii/bar/GpuWidget.qml"

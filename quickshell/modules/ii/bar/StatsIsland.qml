@@ -14,8 +14,9 @@ import QtQuick.Layouts
  * Orden: RAM, GPU, swap, CPU y la bateria del casco. CPU se deja encendido
  * porque es lo que la barra mostraba antes; apagarlo es `showCpu: false`.
  *
- * La del casco va la ULTIMA y desaparece sola cuando el casco esta apagado o
- * fuera de alcance, para no dejar un anillo a cero fingiendo que sabe algo.
+ * La del casco va la PENULTIMA y desaparece sola cuando el casco esta apagado o
+ * fuera de alcance, para no dejar un anillo a cero fingiendo que sabe algo. La
+ * ultima es la del UPS, que hace lo mismo cuando `upsc` no responde.
  */
 MouseArea {
     id: root
@@ -24,6 +25,8 @@ MouseArea {
     property bool showGpu: true
     property bool showSwap: true
     property bool showCasco: true
+    property bool showUps: true
+    property int upsOcultarSobre: 60
 
     implicitWidth: rowLayout.implicitWidth + rowLayout.anchors.leftMargin + rowLayout.anchors.rightMargin
     implicitHeight: Appearance.sizes.barHeight
@@ -85,6 +88,23 @@ MouseArea {
             shown: root.showCasco && probe.cascoHayDato
             Layout.leftMargin: shown ? 6 : 0
             warningThreshold: 101
+        }
+
+        // Bateria del UPS, con la misma regla del icono que el casco. Aqui SI
+        // se usa el rojo, pero para el ESTADO y no para el valor: en bateria el
+        // umbral baja a 0 y el anillo se pinta de rojo sea cual sea el %,
+        // porque lo urgente es que se fue la luz, no cuanto queda.
+        //
+        // En red solo sale por debajo de `upsOcultarSobre`: un 91% fijo no dice
+        // nada. En bateria sale SIEMPRE, tenga lo que tenga: el apagon es el
+        // aviso, y esperar a que baje del umbral costaria ~40 s (en la prueba
+        // del 18-sep cayo de 93 a 71% en 50 s).
+        Resource {
+            iconName: probe.upsBateriaBaja ? "battery_alert" : probe.upsEnBateria ? "power_off" : "power"
+            percentage: probe.upsFraccion
+            shown: root.showUps && probe.upsHayDato && (probe.upsEnBateria || probe.upsBateriaBaja || probe.upsNivel <= root.upsOcultarSobre)
+            Layout.leftMargin: shown ? 6 : 0
+            warningThreshold: probe.upsEnBateria ? 0 : 101
         }
     }
 
