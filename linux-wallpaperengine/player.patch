@@ -1,0 +1,553 @@
+diff --git a/src/WallpaperEngine/Audio/Drivers/Recorders/PulseAudioPlaybackRecorder.cpp b/src/WallpaperEngine/Audio/Drivers/Recorders/PulseAudioPlaybackRecorder.cpp
+index 3a9cd940..654f149f 100644
+--- a/src/WallpaperEngine/Audio/Drivers/Recorders/PulseAudioPlaybackRecorder.cpp
++++ b/src/WallpaperEngine/Audio/Drivers/Recorders/PulseAudioPlaybackRecorder.cpp
+@@ -232,7 +232,10 @@ PulseAudioPlaybackRecorder::~PulseAudioPlaybackRecorder () {
+ }
+ 
+ void PulseAudioPlaybackRecorder::update () {
+-    pa_mainloop_iterate (this->m_mainloop, 0, nullptr);
++    // handle everything that is pending: a single iteration per frame can fall behind the capture
++    // stream, and the delay would keep growing
++    for (int i = 0; i < 64 && pa_mainloop_iterate (this->m_mainloop, 0, nullptr) > 0; i++)
++	;
+ 
+     // interpolate current values to the destination
+     for (int i = 0; i < 64; i++) {
+diff --git a/src/WallpaperEngine/Media/DBusMediaSource.cpp b/src/WallpaperEngine/Media/DBusMediaSource.cpp
+index 83a50f34..26f168c0 100644
+--- a/src/WallpaperEngine/Media/DBusMediaSource.cpp
++++ b/src/WallpaperEngine/Media/DBusMediaSource.cpp
+@@ -3,8 +3,70 @@
+ #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
+ #include "WallpaperEngine/Logging/Log.h"
+ 
++#include <cstdlib>
++#include <spawn.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++extern char** environ;
++
+ using namespace WallpaperEngine::Media;
+ 
++namespace {
++bool isRemoteUrl (const std::string& url) { return url.starts_with ("https://") || url.starts_with ("http://"); }
++
++/**
++ * Downloads a remote cover to a new file in the user's cache. Runs on its own thread so a slow
++ * server never stalls rendering. curl is spawned directly, without a shell, as the url comes from
++ * whatever player is running.
++ */
++std::optional<std::filesystem::path> downloadCover (const std::string& url) {
++    const char* cache = std::getenv ("XDG_CACHE_HOME");
++    const char* home = std::getenv ("HOME");
++
++    if ((cache == nullptr || *cache == '\0') && home == nullptr) {
++	return std::nullopt;
++    }
++
++    const auto directory
++	= (cache != nullptr && *cache != '\0' ? std::filesystem::path (cache) : std::filesystem::path (home) / ".cache")
++	/ "linux-wallpaperengine";
++    std::error_code ec;
++    std::filesystem::create_directories (directory, ec);
++
++    if (ec) {
++	return std::nullopt;
++    }
++
++    std::string file = (directory / "cover-XXXXXX").string ();
++    const int fd = mkstemp (file.data ());
++
++    if (fd == -1) {
++	return std::nullopt;
++    }
++
++    close (fd);
++
++    const char* argv[] = { "curl",	  "-fsSL",	 "--proto", "=http,https", "--max-time", "10",
++			   "--max-filesize", "10485760", "-o",	    file.c_str (), "--",	 url.c_str (),
++			   nullptr };
++    pid_t pid = 0;
++    int status = -1;
++
++    if (posix_spawnp (&pid, "curl", nullptr, nullptr, const_cast<char* const*> (argv), environ) == 0) {
++	while (waitpid (pid, &status, 0) == -1 && errno == EINTR)
++	    ;
++    }
++
++    if (!WIFEXITED (status) || WEXITSTATUS (status) != 0) {
++	std::filesystem::remove (file, ec);
++	return std::nullopt;
++    }
++
++    return file;
++}
++} // namespace
++
+ DBusHandlerResult dbus_message_filter (DBusConnection* connection, DBusMessage* message, void* user_data) {
+     const auto mediaSource = static_cast<DBusMediaSource*> (user_data);
+ 
+@@ -79,6 +141,15 @@ DBusMediaSource::DBusMediaSource (std::chrono::milliseconds updateInterval) : Me
+ }
+ 
+ DBusMediaSource::~DBusMediaSource () {
++    if (this->m_coverDownload.valid ()) {
++	if (const auto file = this->m_coverDownload.get (); file.has_value ()) {
++	    std::error_code ec;
++	    std::filesystem::remove (*file, ec);
++	}
++    }
++
++    this->removeDownloadedCover ();
++
+     dbus_connection_remove_filter (this->m_connection, dbus_message_filter, this);
+ 
+     dbus_connection_unref (this->m_connection);
+@@ -140,22 +211,29 @@ void DBusMediaSource::parseMetadata (DBusMessageIter& variant) {
+ 		this->m_mediaInfo.album = albumStr;
+ 		albumUpdate = true;
+ 	    }
++	} else if (keyStr == "xesam:albumArtist") {
++	    DBusMessageIter arr;
++
++	    dbus_message_iter_recurse (&value, &arr);
++
++	    if (dbus_message_iter_get_arg_type (&arr) == DBUS_TYPE_STRING) {
++		const char* albumArtist = nullptr;
++		dbus_message_iter_get_basic (&arr, &albumArtist);
++
++		std::string albumArtistStr = albumArtist ?: "";
++
++		if (this->m_mediaInfo.albumArtist != albumArtistStr) {
++		    this->m_mediaInfo.albumArtist = albumArtistStr;
++		    metadataUpdate = true;
++		}
++	    }
+ 	} else if (keyStr == "mpris:artUrl") {
+ 	    const char* artUrl = nullptr;
+ 	    dbus_message_iter_get_basic (&value, &artUrl);
+ 
+ 	    std::string artUrlStr = artUrl ?: "";
+ 
+-	    if (artUrlStr.empty () && this->m_mediaInfo.url.has_value ()) {
+-		this->m_mediaInfo.url.reset ();
+-		albumUpdate = true;
+-	    } else if (this->m_mediaInfo.url.has_value () && artUrlStr != *this->m_mediaInfo.url) {
+-		this->m_mediaInfo.url = artUrlStr;
+-		albumUpdate = true;
+-	    } else if (!this->m_mediaInfo.url.has_value ()) {
+-		this->m_mediaInfo.url = artUrlStr;
+-		albumUpdate = true;
+-	    }
++	    this->requestCover (artUrlStr);
+ 	} else if (keyStr == "mpris:length") {
+ 	    int64_t length = 0;
+ 	    dbus_message_iter_get_basic (&value, &length);
+@@ -183,6 +261,72 @@ void DBusMediaSource::parseMetadata (DBusMessageIter& variant) {
+     }
+ }
+ 
++void DBusMediaSource::requestCover (const std::string& url) {
++    if (url == this->m_coverUrl) {
++	return;
++    }
++
++    this->m_coverUrl = url;
++
++    if (isRemoteUrl (url)) {
++	// keep showing the current cover until the new one is available
++	this->pollCoverDownload ();
++	return;
++    }
++
++    if (url.empty ()) {
++	this->m_mediaInfo.url.reset ();
++    } else {
++	this->m_mediaInfo.url = url;
++    }
++
++    this->fireAlbumArtListeners ();
++    this->removeDownloadedCover ();
++}
++
++void DBusMediaSource::pollCoverDownload () {
++    if (this->m_coverDownload.valid ()) {
++	if (this->m_coverDownload.wait_for (std::chrono::seconds (0)) != std::future_status::ready) {
++	    return;
++	}
++
++	const auto file = this->m_coverDownload.get ();
++	const bool stillWanted = this->m_downloadingUrl == this->m_coverUrl;
++
++	if (!file.has_value ()) {
++	    sLog.error ("Could not download the album cover");
++	} else if (stillWanted) {
++	    this->m_mediaInfo.url = "file://" + file->string ();
++	    this->fireAlbumArtListeners ();
++	    this->removeDownloadedCover ();
++	    this->m_downloadedCover = file;
++	} else {
++	    std::error_code ec;
++	    std::filesystem::remove (*file, ec);
++	}
++
++	if (stillWanted) {
++	    return;
++	}
++    } else if (this->m_downloadingUrl == this->m_coverUrl) {
++	return;
++    }
++
++    this->m_downloadingUrl = this->m_coverUrl;
++
++    if (isRemoteUrl (this->m_coverUrl)) {
++	this->m_coverDownload = std::async (std::launch::async, downloadCover, this->m_coverUrl);
++    }
++}
++
++void DBusMediaSource::removeDownloadedCover () {
++    if (this->m_downloadedCover.has_value ()) {
++	std::error_code ec;
++	std::filesystem::remove (*this->m_downloadedCover, ec);
++	this->m_downloadedCover.reset ();
++    }
++}
++
+ void DBusMediaSource::parsePlaybackStatus (DBusMessageIter& variant, const char* sender) {
+     const char* status = nullptr;
+     dbus_message_iter_get_basic (&variant, &status);
+@@ -219,6 +363,7 @@ void DBusMediaSource::parsePosition (DBusMessageIter& variant) {
+ 
+ void DBusMediaSource::update () {
+     this->MediaSource::update ();
++    this->pollCoverDownload ();
+ 
+     // drain any dbus events
+     dbus_connection_read_write (this->m_connection, 0);
+@@ -312,6 +457,11 @@ void DBusMediaSource::detectPlayer () {
+ 	    break;
+ 	}
+     }
++
++    // nothing is playing, but a paused player still has a song to show
++    if (!this->m_currentPlayer.has_value ()) {
++	this->m_currentPlayer = players.front ();
++    }
+ }
+ 
+ void DBusMediaSource::initialStatusFetch () {
+diff --git a/src/WallpaperEngine/Media/DBusMediaSource.h b/src/WallpaperEngine/Media/DBusMediaSource.h
+index 8bc6a180..c9e78e4d 100644
+--- a/src/WallpaperEngine/Media/DBusMediaSource.h
++++ b/src/WallpaperEngine/Media/DBusMediaSource.h
+@@ -2,6 +2,8 @@
+ 
+ #include "MediaSource.h"
+ #include <dbus/dbus.h>
++#include <filesystem>
++#include <future>
+ 
+ namespace WallpaperEngine::Media {
+ class DBusMediaSource : public MediaSource {
+@@ -20,6 +22,12 @@ protected:
+     void initialStatusFetch ();
+     void detectPlayer ();
+ 
++    /** Publishes a new album art URL, downloading it first when it is not a local file */
++    void requestCover (const std::string& url);
++    /** Publishes the downloaded cover once it is ready and starts the next queued download */
++    void pollCoverDownload ();
++    void removeDownloadedCover ();
++
+     DBusMessage* dbusMessage (
+ 	const char* bus_name, const char* path, const char* interface, const char* method, const char* iface = nullptr,
+ 	const char* prop = nullptr
+@@ -28,5 +36,12 @@ protected:
+     std::optional<std::string> m_currentPlayer = std::nullopt;
+ 
+     DBusConnection* m_connection;
++
++    /** Last album art URL reported by the player */
++    std::string m_coverUrl;
++    /** URL being downloaded, empty when idle */
++    std::string m_downloadingUrl;
++    std::future<std::optional<std::filesystem::path>> m_coverDownload;
++    std::optional<std::filesystem::path> m_downloadedCover = std::nullopt;
+ };
+ }
+\ No newline at end of file
+diff --git a/src/WallpaperEngine/Media/MediaSource.cpp b/src/WallpaperEngine/Media/MediaSource.cpp
+index f3c61269..b395fba9 100644
+--- a/src/WallpaperEngine/Media/MediaSource.cpp
++++ b/src/WallpaperEngine/Media/MediaSource.cpp
+@@ -33,6 +33,7 @@ void MediaSource::update () {
+     }
+ 
+     this->performUpdate ();
++    m_nextUpdate = std::chrono::steady_clock::now () + m_updateInterval;
+ }
+ 
+ std::function<void ()> MediaSource::addMetadataListener (std::function<void (const MediaInfo&)> listener) {
+diff --git a/src/WallpaperEngine/Media/MediaSource.h b/src/WallpaperEngine/Media/MediaSource.h
+index 300a30ca..9d35e599 100644
+--- a/src/WallpaperEngine/Media/MediaSource.h
++++ b/src/WallpaperEngine/Media/MediaSource.h
+@@ -19,6 +19,7 @@ public:
+ 	std::string title;
+ 	std::string artist;
+ 	std::string album;
++	std::string albumArtist;
+ 	std::optional<std::string> url;
+ 	double duration;
+ 	double position;
+diff --git a/src/WallpaperEngine/Render/Objects/CText.cpp b/src/WallpaperEngine/Render/Objects/CText.cpp
+index 8368634f..08cbe9b5 100644
+--- a/src/WallpaperEngine/Render/Objects/CText.cpp
++++ b/src/WallpaperEngine/Render/Objects/CText.cpp
+@@ -1,5 +1,7 @@
+ #include "CText.h"
+ 
++#include <algorithm>
++#include <cmath>
+ #include <filesystem>
+ #include <vector>
+ 
+@@ -55,6 +57,36 @@ void main() {
+ }
+ )glsl";
+ 
++// Scene units per point: matches the box sizes Wallpaper Engine stores next to each text object.
++constexpr float kUnitsPerPoint = 25.0f / 12.0f;
++
++/** Decodes the UTF-8 character at pos and moves pos past it. Invalid bytes become U+FFFD. */
++char32_t nextCodepoint (const std::string& text, size_t& pos) {
++    const auto lead = static_cast<unsigned char> (text[pos++]);
++
++    if (lead < 0x80) {
++	return lead;
++    }
++
++    const int extra = lead >= 0xF0 && lead < 0xF8 ? 3 : lead >= 0xE0 && lead < 0xF0 ? 2 : lead >= 0xC2 && lead < 0xE0 ? 1 : 0;
++
++    if (extra == 0) {
++	return 0xFFFD;
++    }
++
++    char32_t codepoint = lead & (0x3F >> extra);
++
++    for (int i = 0; i < extra; i++) {
++	if (pos >= text.size () || (static_cast<unsigned char> (text[pos]) & 0xC0) != 0x80) {
++	    return 0xFFFD;
++	}
++
++	codepoint = (codepoint << 6) | (static_cast<unsigned char> (text[pos++]) & 0x3F);
++    }
++
++    return codepoint;
++}
++
+ GLuint compileShader (GLenum type, const char* source) {
+     GLuint shader = glCreateShader (type);
+     glShaderSource (shader, 1, &source, nullptr);
+@@ -202,14 +234,11 @@ bool CText::loadSystemFont () {
+ }
+ 
+ unsigned int CText::computeEffectivePixelSize () const {
+-    // WE text objects often come with scale ~0.09 that, combined with a modest
+-    // pointsize, would rasterize glyphs to ~2px on screen (invisible). Rasterize
+-    // at higher resolution so that after the model scale is applied in render()
+-    // the on-screen size matches the intended pointsize.
+-    const glm::vec3 initialScale = m_text.scale->value->getVec3 ();
+-    const float avgScale = (initialScale.x + initialScale.y) * 0.5f;
+-    const float compensate = (avgScale > 0.0f && avgScale < 1.0f) ? std::min (1.0f / avgScale, 32.0f) : 1.0f;
+-    return std::max<unsigned int> (1u, static_cast<unsigned int> (m_text.pointSize->value->getFloat () * compensate));
++    // Rasterize at the size the text takes in the scene; the quad compensates for the object's scale.
++    const glm::vec3 scale = m_text.scale->value->getVec3 ();
++    const float avgScale = std::max (0.01f, (std::abs (scale.x) + std::abs (scale.y)) * 0.5f);
++    const float size = m_text.pointSize->value->getFloat () * kUnitsPerPoint * avgScale;
++    return static_cast<unsigned int> (std::clamp (std::round (size), 1.0f, 1024.0f));
+ }
+ 
+ void CText::initScriptLayer () {
+@@ -239,11 +268,12 @@ void CText::rebuildTextureFrom (const std::string& text) {
+     FT_GlyphSlot slot = m_ftFace->glyph;
+ 
+     int penX = 0;
+-    int maxAscent = 0;
+-    int maxDescent = 0;
++    // start from the font's line height so the baseline doesn't move with the letters in the text
++    int maxAscent = static_cast<int> (m_ftFace->size->metrics.ascender >> 6);
++    int maxDescent = static_cast<int> (-m_ftFace->size->metrics.descender >> 6);
+ 
+-    for (unsigned char c : text) {
+-	if (FT_Load_Char (m_ftFace, static_cast<FT_ULong> (c), FT_LOAD_RENDER) != 0) {
++    for (size_t pos = 0; pos < text.size ();) {
++	if (FT_Load_Char (m_ftFace, static_cast<FT_ULong> (nextCodepoint (text, pos)), FT_LOAD_RENDER) != 0) {
+ 	    continue;
+ 	}
+ 	penX += slot->advance.x >> 6;
+@@ -256,8 +286,8 @@ void CText::rebuildTextureFrom (const std::string& text) {
+     std::vector<uint8_t> pixels (static_cast<size_t> (width) * height, 0);
+ 
+     penX = 0;
+-    for (unsigned char c : text) {
+-	if (FT_Load_Char (m_ftFace, static_cast<FT_ULong> (c), FT_LOAD_RENDER) != 0) {
++    for (size_t pos = 0; pos < text.size ();) {
++	if (FT_Load_Char (m_ftFace, static_cast<FT_ULong> (nextCodepoint (text, pos)), FT_LOAD_RENDER) != 0) {
+ 	    continue;
+ 	}
+ 
+@@ -294,7 +324,9 @@ void CText::rebuildTextureFrom (const std::string& text) {
+     }
+ 
+     m_textureSize = { width, height };
+-    m_quadSize = { static_cast<float> (width), static_cast<float> (height) };
++    // back to the object's own units, the model matrix applies its scale
++    const float units = m_text.pointSize->value->getFloat () * kUnitsPerPoint / static_cast<float> (m_lastPixelSize);
++    m_quadSize = { static_cast<float> (width) * units, static_cast<float> (height) * units };
+     m_lastRenderedText = text;
+ 
+     uploadQuadVertices ();
+@@ -337,18 +369,21 @@ void CText::buildShader () {
+ }
+ 
+ void CText::uploadQuadVertices () {
+-    // Quad centered at the origin, sized in pixels. Scene-space placement is
++    // Quad placed around the origin following the horizontal alignment, sized in object units. Scene-space placement is
+     // done via the model matrix using the object's origin/scale. VBO contents
+     // are re-uploaded whenever the glyph bitmap is rebuilt so the quad always
+     // matches the current texture dimensions.
+-    const float hx = m_quadSize.x * 0.5f;
++    const float left = m_text.alignment == "left" ? 0.0f
++	: m_text.alignment == "right"		  ? -m_quadSize.x
++						  : m_quadSize.x * -0.5f;
++    const float right = left + m_quadSize.x;
+     const float hy = m_quadSize.y * 0.5f;
+     // With vflip=true (Wayland/GLFW), GL y- = screen top. So the quad bottom (y=-hy,
+     // lower GL y) appears at screen top. UV.v=0 here = FT glyph top → shows at screen top ✓
+     const float verts[] = {
+ 	// pos        // uv
+-	-hx, -hy, 0.0f, 0.0f, hx, -hy, 1.0f, 0.0f, hx,  hy, 1.0f, 1.0f,
+-	-hx, -hy, 0.0f, 0.0f, hx, hy,  1.0f, 1.0f, -hx, hy, 0.0f, 1.0f,
++	left, -hy, 0.0f, 0.0f, right, -hy, 1.0f, 0.0f, right, hy, 1.0f, 1.0f,
++	left, -hy, 0.0f, 0.0f, right, hy,  1.0f, 1.0f, left,  hy, 0.0f, 1.0f,
+     };
+ 
+     const bool firstUpload = (m_vao == 0);
+@@ -407,17 +442,13 @@ void CText::render () {
+     const glm::vec3 scale = m_text.scale->value->getVec3 ();
+     const glm::vec3 origin = m_text.origin->value->getVec3 ();
+ 
+-    // WE uses a Y-down coordinate system (origin at top-left, y increases downward).
+-    // The final FBO is presented to screen with vflip=true on Wayland/GLFW, which maps
+-    // GL y- to screen top and GL y+ to screen bottom. This effectively inverts Y again,
+-    // so we need: gl_y = origin.y - scene_h/2  (not the CImage-style scene_h/2 - origin.y).
+-    // CImage pre-compensates for X11 (no vflip) and gets corrected by the Wayland vflip.
+-    // CText renders with direct vflip-aware coordinates.
++    // Scene coordinates have Y going up from the bottom-left corner. The final FBO is presented with
++    // vflip=true on Wayland/GLFW (GL y- = screen top), so Y has to be inverted here, as CImage does.
+     const float scene_w = getScene ().getCamera ().getWidth ();
+     const float scene_h = getScene ().getCamera ().getHeight ();
+     const glm::vec3 gl_origin = {
+ 	origin.x - scene_w * 0.5f,
+-	origin.y - scene_h * 0.5f,
++	scene_h * 0.5f - origin.y,
+ 	origin.z,
+     };
+ 
+diff --git a/src/WallpaperEngine/Render/Objects/Effects/CPass.cpp b/src/WallpaperEngine/Render/Objects/Effects/CPass.cpp
+index e93c2937..371fd7e8 100644
+--- a/src/WallpaperEngine/Render/Objects/Effects/CPass.cpp
++++ b/src/WallpaperEngine/Render/Objects/Effects/CPass.cpp
+@@ -214,7 +214,7 @@ std::shared_ptr<const TextureProvider> CPass::resolveTexture0 () {
+ 	return texture0;
+     }
+ 
+-    auto& chain = it->second;
++    auto chain = it->second;
+ 
+     do {
+ 	texture0 = chain->texture;
+diff --git a/src/WallpaperEngine/Scripting/ScriptEngine.cpp b/src/WallpaperEngine/Scripting/ScriptEngine.cpp
+index b4ff0489..6a9af97a 100644
+--- a/src/WallpaperEngine/Scripting/ScriptEngine.cpp
++++ b/src/WallpaperEngine/Scripting/ScriptEngine.cpp
+@@ -419,6 +419,10 @@ ScriptLayerHandle ScriptEngine::createLayerScript (
+ 	<< "                  if (typeof r === 'string') thisLayer.text = r;\n"
+ 	<< "                }\n"
+ 	<< "              : null,\n"
++	<< "    mediaPropertiesChanged: (typeof mediaPropertiesChanged === 'function') ? mediaPropertiesChanged : null,\n"
++	<< "    mediaPlaybackChanged: (typeof mediaPlaybackChanged === 'function') ? mediaPlaybackChanged : null,\n"
++	<< "    mediaTimelineChanged: (typeof mediaTimelineChanged === 'function') ? mediaTimelineChanged : null,\n"
++	<< "    mediaThumbnailChanged: (typeof mediaThumbnailChanged === 'function') ? mediaThumbnailChanged : null,\n"
+ 	<< "    _scriptProperties: (typeof scriptProperties !== 'undefined') ? scriptProperties : __props\n"
+ 	<< "  };\n"
+ 	<< "})();\n";
+@@ -481,6 +485,11 @@ void ScriptEngine::tickLayer (ScriptLayerHandle handle, double time, double delt
+     if (it != this->m_layerInitialized.end () && !it->second) {
+ 	callHook ("_init", "layer.init");
+ 	it->second = true;
++
++	// the player is queried before any layer exists, so tell this one what is on right now
++	if (const auto& media = this->m_mediaSource.getMediaInfo (); !media.title.empty ()) {
++	    this->notifyMediaUpdate (media);
++	}
+     }
+     callHook ("_tick", "layer.update");
+ 
+@@ -658,6 +667,10 @@ void ScriptEngine::notifyMediaUpdate (const Media::MediaSource::MediaInfo& media
+     // set properties
+     JS_SetPropertyStr (ctx, propertiesEvent, "title", JS_NewString (ctx, media.title.c_str ()));
+     JS_SetPropertyStr (ctx, propertiesEvent, "artist", JS_NewString (ctx, media.artist.c_str ()));
++    JS_SetPropertyStr (
++	ctx, propertiesEvent, "albumArtist",
++	JS_NewString (ctx, (media.albumArtist.empty () ? media.artist : media.albumArtist).c_str ())
++    );
+     JS_SetPropertyStr (ctx, propertiesEvent, "albumTitle", JS_NewString (ctx, media.album.c_str ()));
+ 
+     JSValue playbackEvent = JS_NewObject (ctx);
+@@ -695,6 +708,42 @@ void ScriptEngine::notifyMediaUpdate (const Media::MediaSource::MediaInfo& media
+ 	JS_FreeValue (ctx, result4);
+     }
+ 
++    // text layers live in their own registry
++    if (this->m_layerRegistryReady) {
++	JSValue globalObj = JS_GetGlobalObject (ctx);
++	JSValue layers = JS_GetPropertyStr (ctx, globalObj, "__textLayers");
++
++	for (const auto& [handle, initialized] : this->m_layerInitialized) {
++	    if (!initialized) {
++		continue;
++	    }
++
++	    JSValue layer = JS_GetPropertyUint32 (ctx, layers, static_cast<uint32_t> (handle));
++
++	    const auto notify = [&] (const char* name, JSValue* args) {
++		JSValue result = this->call (layer, 1, args, name);
++
++		if (JS_IsException (result)) {
++		    logJSException (ctx, name);
++		}
++
++		JS_FreeValue (ctx, result);
++	    };
++
++	    if (JS_IsObject (layer)) {
++		notify ("mediaPropertiesChanged", propertiesArgs);
++		notify ("mediaPlaybackChanged", playbackArgs);
++		notify ("mediaTimelineChanged", mediaTimelineArgs);
++		notify ("mediaThumbnailChanged", mediaThumbnailArgs);
++	    }
++
++	    JS_FreeValue (ctx, layer);
++	}
++
++	JS_FreeValue (ctx, layers);
++	JS_FreeValue (ctx, globalObj);
++    }
++
+     // free all created objects as we don't keep a ref to them anymore
+     JS_FreeValue (ctx, propertiesEvent);
+     JS_FreeValue (ctx, playbackEvent);
